@@ -5,8 +5,16 @@
 #  pull request branch (pull requests created with the default token don't
 #  trigger workflows by themselves).
 #
-# Requires "Allow GitHub Actions to create and approve pull requests" in
-#  Settings -> Actions -> General -> Workflow permissions.
+# Opening the pull request needs one of:
+# - "Allow GitHub Actions to create and approve pull requests" ticked in
+#   Settings -> Actions -> General -> Workflow permissions (off by default,
+#   GitHub then refuses with "GitHub Actions is not permitted to create or
+#   approve pull requests"), or
+# - a repository secret UPDATE_PR_TOKEN: a fine-grained personal access token
+#   for this repository with "Contents" and "Pull requests" read/write. Pull
+#   requests opened with it start the build/test workflow by themselves.
+# If neither is set up, the branch is still pushed and tested, and the run
+#  fails with a link to open the pull request by hand.
 
 name: Check for LosslessCut updates
 
@@ -22,6 +30,7 @@ permissions:
 
 env:
   BRANCH: update/losslesscut
+  HAS_PR_TOKEN: ${{ secrets.UPDATE_PR_TOKEN != '' }}
 
 jobs:
   check:
@@ -77,8 +86,12 @@ jobs:
       - name: Create pull request
         if: steps.version.outputs.update == 'true'
         id: pr
+        # Checked below, so that the branch is still tested when GitHub
+        #  refuses to open the pull request
+        continue-on-error: true
         uses: peter-evans/create-pull-request@v8
         with:
+          token: ${{ secrets.UPDATE_PR_TOKEN || github.token }}
           branch: ${{ env.BRANCH }}
           delete-branch: true
           commit-message: Update LosslessCut to ${{ steps.version.outputs.latest }}
@@ -91,8 +104,30 @@ jobs:
             The "Build and test" workflow (amd64 smoke test, arm64/armv7 builds) is started on this branch, its results show up as checks.
             Merging publishes the new image.
 
+      # Pushes and pull requests made with the default token don't start
+      #  workflows, those made with UPDATE_PR_TOKEN do
       - name: Start the build and test workflow
-        if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
+        if: >-
+          steps.version.outputs.update == 'true' && env.HAS_PR_TOKEN != 'true' && (
+            steps.pr.outcome == 'failure' ||
+            steps.pr.outputs.pull-request-operation == 'created' ||
+            steps.pr.outputs.pull-request-operation == 'updated')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run ci.yaml --ref "$BRANCH"
+        run: |
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            gh workflow run ci.yaml --ref "$BRANCH"
+          fi
+
+      - name: Report a pull request that couldn't be opened
+        if: steps.pr.outcome == 'failure'
+        env:
+          LATEST: ${{ steps.version.outputs.latest }}
+        run: |
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${GITHUB_REF_NAME}...${BRANCH}?expand=1"
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            echo "::error::Could not open the pull request for LosslessCut ${LATEST}. Tick \"Allow GitHub Actions to create and approve pull requests\" (Settings -> Actions -> General) or add an UPDATE_PR_TOKEN secret, see the top of this workflow. The branch ${BRANCH} is pushed and tested, open the pull request by hand: ${url}"
+          else
+            echo "::error::Could not push ${BRANCH} or open the pull request for LosslessCut ${LATEST}, see the \"Create pull request\" step"
+          fi
+          exit 1
